@@ -1,0 +1,8 @@
+
+Employees get 18 days of paid annual leave per year.
+Leave requests must be submitted 2 weeks in advance through the HR portal.
+Medical leave requires a valid doctor's certificate within 48 hours.
+Remote work is allowed up to 3 days per week with manager approval.
+Office is open Monday to Friday 9am to 6pm.
+Python and Flask are used for backend development.
+All code must pass code review before merging to the main branch.

@@ -1,84 +1,235 @@
 import os
+import shutil
+
 import chromadb
-from chromadb.config import Settings
-from langchain_community.embeddings import HuggingFaceEmbeddings
+
+from langchain_community.embeddings import (
+    HuggingFaceEmbeddings
+)
+
 from langchain_community.vectorstores import Chroma
 
+from langchain_community.retrievers import (
+    BM25Retriever
+)
 
-CHROMA_DIR   = "chroma_db"          
-COLLECTION   = "rag_documents"      
-EMBED_MODEL  = "all-MiniLM-L6-v2"  
-TOP_K        = 4                    
+from langchain.retrievers import EnsembleRetriever
+
+from langchain_core.documents import Document
 
 
-# 1. Load the embedding model  
+CHROMA_DIR = "chroma_db"
 
+COLLECTION = "rag_documents"
+
+EMBED_MODEL = "all-MiniLM-L6-v2"
+
+TOP_K = 4
+
+
+# Cached embedding model
 _embeddings_instance = None
+
+# Cached hybrid retriever
+_hybrid_retriever = None
+
 
 def get_embeddings():
     """
-    Returns a cached LangChain-compatible HuggingFace embedding model.
-    Loading this model is expensive (~90MB + init time) — caching it
-    as a singleton prevents repeated memory spikes on every request,
-    which is critical on memory-constrained hosting (e.g. Render free tier).
+    Loads and caches the HuggingFace embedding model.
     """
+
     global _embeddings_instance
+
     if _embeddings_instance is None:
+
         _embeddings_instance = HuggingFaceEmbeddings(
             model_name=EMBED_MODEL,
-            model_kwargs={"device": "cpu"},
-            encode_kwargs={"normalize_embeddings": True}
+
+            model_kwargs={
+                "device": "cpu"
+            },
+
+            encode_kwargs={
+                "normalize_embeddings": True
+            }
         )
+
     return _embeddings_instance
 
 
-#  2. Get (or create) the ChromaDB vector store 
-
 def get_vectorstore():
     """
-    Opens existing ChromaDB collection from disk,
-    or creates a new one if it doesn't exist yet.
+    Creates or connects to the persistent ChromaDB store.
     """
+
     embeddings = get_embeddings()
+
     vectorstore = Chroma(
         collection_name=COLLECTION,
+
         embedding_function=embeddings,
-        persist_directory=CHROMA_DIR,   
+
+        persist_directory=CHROMA_DIR
     )
+
     return vectorstore
 
 
-#  3. Add new document chunks to ChromaDB 
+def refresh_hybrid_retriever():
+    """
+    Loads all stored chunks from ChromaDB.
+
+    Creates:
+        1. BM25 keyword retriever
+        2. Vector semantic retriever
+        3. Ensemble retriever
+
+    The EnsembleRetriever combines rankings using
+    reciprocal-rank fusion.
+    """
+
+    global _hybrid_retriever
+
+    vectorstore = get_vectorstore()
+
+    stored_data = vectorstore._collection.get(
+        include=[
+            "documents",
+            "metadatas"
+        ]
+    )
+
+    contents = stored_data.get("documents") or []
+
+    metadatas = stored_data.get("metadatas") or []
+
+    documents = []
+
+    for content, metadata in zip(
+        contents,
+        metadatas
+    ):
+
+        if content and content.strip():
+
+            documents.append(
+                Document(
+                    page_content=content,
+
+                    metadata=metadata or {}
+                )
+            )
+
+    if not documents:
+
+        _hybrid_retriever = None
+
+        return None
+
+    # Keyword-based retrieval
+    bm25_retriever = BM25Retriever.from_documents(
+        documents
+    )
+
+    bm25_retriever.k = TOP_K
+
+    # Semantic/vector retrieval
+    vector_retriever = vectorstore.as_retriever(
+        search_kwargs={
+            "k": TOP_K
+        }
+    )
+
+    # Combine retrieval methods
+    _hybrid_retriever = EnsembleRetriever(
+        retrievers=[
+            bm25_retriever,
+            vector_retriever
+        ],
+
+        weights=[
+            0.5,
+            0.5
+        ]
+    )
+
+    print(
+        f"Hybrid retriever ready with "
+        f"{len(documents)} chunks"
+    )
+
+    return _hybrid_retriever
+
+
+def get_hybrid_retriever():
+    """
+    Returns the cached hybrid retriever.
+
+    Builds it when it does not exist.
+    """
+
+    global _hybrid_retriever
+
+    if _hybrid_retriever is None:
+
+        return refresh_hybrid_retriever()
+
+    return _hybrid_retriever
+
 
 def add_documents(chunks):
     """
-    Embeds a list of LangChain Document chunks and stores
-    them in ChromaDB. Safe to call multiple times —
-    ChromaDB appends without wiping existing data.
+    Adds document chunks to ChromaDB.
+
+    Refreshes the BM25 retriever after insertion
+    so both retrievers use the updated corpus.
     """
+
     vectorstore = get_vectorstore()
+
     vectorstore.add_documents(chunks)
-    print(f"Added {len(chunks)} chunks to ChromaDB")
+
+    refresh_hybrid_retriever()
+
+    print(
+        f"Added {len(chunks)} chunks to ChromaDB"
+    )
+
     return vectorstore
 
 
-#  4. Search ChromaDB with a user query 
-
 def search(query: str, k: int = TOP_K):
     """
-    Converts query to embedding, finds top-k most similar chunks.
-    Returns list of (Document, score) tuples.
+    Performs vector-only similarity search.
+
+    Kept for baseline comparison and evaluation.
     """
+
     vectorstore = get_vectorstore()
-    results = vectorstore.similarity_search_with_score(query, k=k)
-    return results
 
+    return vectorstore.similarity_search_with_score(
+        query,
+        k=k
+    )
 
-#  5. Reset ChromaDB (clears everything — use carefully) 
 
 def reset_vectorstore():
-    """Wipes the ChromaDB collection. Used when user re-uploads all docs."""
-    import shutil
+    """
+    Removes the persistent ChromaDB directory.
+
+    Note:
+        This currently resets the shared database.
+        User-specific document isolation is planned
+        for a later development phase.
+    """
+
+    global _hybrid_retriever
+
     if os.path.exists(CHROMA_DIR):
+
         shutil.rmtree(CHROMA_DIR)
+
         print("ChromaDB cleared.")
+
+    _hybrid_retriever = None

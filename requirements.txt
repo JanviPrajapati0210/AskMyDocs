@@ -1,14 +1,25 @@
-flask
+Flask
 python-dotenv
+
 langchain==0.3.27
 langchain-community==0.3.27
 langchain-groq==0.2.5
+langchain-text-splitters
+
 chromadb
 sentence-transformers
+
 pypdf
 python-docx
 tiktoken
+docx2txt
 gunicorn
 requests
+
 --extra-index-url https://download.pytorch.org/whl/cpu
 torch
+
+rank_bm25
+
+# Development and automated tests
+pytest==8.4.2

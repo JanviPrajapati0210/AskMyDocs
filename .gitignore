@@ -1,6 +1,24 @@
+# Environment secrets
 .env
-venv/
-chroma_db/
+.env.*
+
+# Python cache
 __pycache__/
-*.pyc
-uploads/
+*.py[cod]
+.pytest_cache/
+
+# Virtual environments
+.venv/
+venv/
+
+# Runtime data
+uploads/*
+!uploads/.gitkeep
+
+chroma_db/
+*.log
+
+# OS/editor files
+.DS_Store
+.vscode/
+.idea/
