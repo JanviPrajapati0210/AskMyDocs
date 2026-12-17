@@ -4,6 +4,8 @@ import traceback
 import uuid
 import json
 import secrets
+import shutil
+import zipfile
 
 from flask import (
     Flask,
@@ -15,6 +17,7 @@ from flask import (
 )
 
 from werkzeug.utils import secure_filename
+from werkzeug.exceptions import RequestEntityTooLarge
 
 from dotenv import load_dotenv
 
@@ -24,6 +27,7 @@ from rag.embedder import (
     add_documents,
     reset_workspace,
     get_document_summary,
+    delete_document,
     WorkspaceRequiredError
 )
 
@@ -63,6 +67,13 @@ ALLOWED_EXTENSIONS = {
 }
 
 app.config["UPLOAD_FOLDER"] = UPLOAD_FOLDER
+MAX_CONTENT_LENGTH = 32 * 1024 * 1024
+MAX_FILE_SIZE = 10 * 1024 * 1024
+MAX_FILES_PER_REQUEST = 5
+MAX_BATCH_SIZE = 30 * 1024 * 1024
+MAX_FILENAME_LENGTH = 150
+MAX_DOCX_UNCOMPRESSED_SIZE = 50 * 1024 * 1024
+app.config["MAX_CONTENT_LENGTH"] = MAX_CONTENT_LENGTH
 
 os.makedirs(
     UPLOAD_FOLDER,
@@ -93,6 +104,103 @@ def allowed_file(filename):
         and filename.rsplit(".", 1)[1].lower()
         in ALLOWED_EXTENSIONS
     )
+
+
+def _stream_size(stream):
+    current_position = stream.tell()
+    stream.seek(0, os.SEEK_END)
+    size = stream.tell()
+    stream.seek(current_position)
+    return size
+
+
+def _validate_file_content(file, extension):
+    """Validate inexpensive format markers before invoking document parsers."""
+    stream = file.stream
+    stream.seek(0)
+    try:
+        if extension == "pdf":
+            if stream.read(5) != b"%PDF-":
+                raise ValueError("File content does not match PDF format.")
+
+        elif extension == "docx":
+            try:
+                with zipfile.ZipFile(stream) as archive:
+                    names = set(archive.namelist())
+                    required = {"word/document.xml", "[Content_Types].xml"}
+                    if not required.issubset(names):
+                        raise ValueError("DOCX package is missing required parts.")
+                    if sum(info.file_size for info in archive.infolist()) > MAX_DOCX_UNCOMPRESSED_SIZE:
+                        raise ValueError("DOCX package expands beyond the permitted size.")
+                    corrupt_entry = archive.testzip()
+                    if corrupt_entry is not None:
+                        raise ValueError("DOCX package integrity check failed.")
+            except Exception as exc:
+                raise ValueError("File content is not a valid DOCX archive.") from exc
+    finally:
+        stream.seek(0)
+
+
+def _preflight_uploads(files):
+    """Validate every file and the batch before any upload path is created."""
+    if not files:
+        raise ValueError("No files selected.")
+    if len(files) > MAX_FILES_PER_REQUEST:
+        raise ValueError(f"Upload no more than {MAX_FILES_PER_REQUEST} files at a time.")
+
+    prepared = []
+    total_size = 0
+
+    for file in files:
+        original_name = file.filename or ""
+        if not original_name.strip():
+            raise ValueError("Every selected file must have a filename.")
+
+        filename = secure_filename(original_name)
+        if not filename:
+            raise ValueError("A selected filename is invalid.")
+        if len(filename) > MAX_FILENAME_LENGTH:
+            raise ValueError(f"Filenames must be {MAX_FILENAME_LENGTH} characters or fewer.")
+        if not allowed_file(filename):
+            raise ValueError(f"'{filename}' is not supported. Use PDF, DOCX, or TXT.")
+
+        extension = filename.rsplit(".", 1)[1].lower()
+        try:
+            size = _stream_size(file.stream)
+        except (OSError, ValueError) as exc:
+            raise ValueError("Unable to inspect an uploaded file stream.") from exc
+        if size > MAX_FILE_SIZE:
+            limit_mb = MAX_FILE_SIZE // (1024 * 1024)
+            raise ValueError(f"'{filename}' exceeds the {limit_mb} MB per-file limit.")
+        total_size += size
+        if total_size > MAX_BATCH_SIZE:
+            limit_mb = MAX_BATCH_SIZE // (1024 * 1024)
+            raise ValueError(f"The combined upload exceeds the {limit_mb} MB batch limit.")
+
+        try:
+            _validate_file_content(file, extension)
+        except (ValueError, zipfile.BadZipFile) as exc:
+            raise ValueError(f"'{filename}' is not a valid {extension.upper()} file.") from exc
+
+        prepared.append((file, filename))
+
+    return prepared
+
+
+def _cleanup_new_upload(document_folder, workspace_folder, workspace_folder_created):
+    shutil.rmtree(document_folder, ignore_errors=True)
+    if workspace_folder_created:
+        try:
+            os.rmdir(workspace_folder)
+        except OSError:
+            # It may contain another valid upload; leave it intact.
+            pass
+
+
+@app.errorhandler(RequestEntityTooLarge)
+def handle_request_too_large(_error):
+    limit_mb = MAX_CONTENT_LENGTH // (1024 * 1024)
+    return jsonify({"error": f"Upload request exceeds the {limit_mb} MB limit."}), 413
 
 
 def get_memory():
@@ -176,59 +284,34 @@ def upload():
 
     files = request.files.getlist("file")
 
-    if not files or all(
-        f.filename == ""
-        for f in files
-    ):
-
-        return jsonify({
-
-            "error": "No files selected."
-
-        }), 400
+    try:
+        prepared_files = _preflight_uploads(files)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
 
     uploaded = []
 
     total_chunks = 0
 
-    for file in files:
-
-        if file.filename == "":
-            continue
-
-        if not allowed_file(file.filename):
-
-            return jsonify({
-
-                "error": (
-                    f"'{file.filename}' is not supported. "
-                    "Use PDF, DOCX, or TXT."
-                )
-
-            }), 400
-
-        filename = secure_filename(
-            file.filename
-        )
+    for file, filename in prepared_files:
 
         workspace_id = get_workspace_id()
-        workspace_folder = os.path.join(
-            app.config["UPLOAD_FOLDER"], workspace_id
-        )
-        os.makedirs(workspace_folder, exist_ok=True)
-        filepath = os.path.join(
-            workspace_folder,
-            filename
-        )
-
-        file.save(filepath)
+        document_id = str(uuid.uuid4())
+        workspace_folder = os.path.join(app.config["UPLOAD_FOLDER"], workspace_id)
+        document_folder = os.path.join(workspace_folder, document_id)
+        filepath = os.path.join(document_folder, filename)
+        workspace_folder_created = not os.path.isdir(workspace_folder)
+        indexing_attempted = False
 
         try:
+
+            os.makedirs(document_folder, exist_ok=False)
+            file.save(filepath)
 
             chunks = load_and_chunk(filepath)
 
             if len(chunks) == 0:
-
+                _cleanup_new_upload(document_folder, workspace_folder, workspace_folder_created)
                 return jsonify({
 
                     "error": (
@@ -238,20 +321,33 @@ def upload():
 
                 }), 400
 
-            add_documents(chunks, workspace_id=workspace_id, document_id=uuid.uuid4().hex)
+            for chunk in chunks:
+                chunk.metadata["filename"] = filename
+                chunk.metadata["document_id"] = document_id
+
+            indexing_attempted = True
+            add_documents(chunks, workspace_id=workspace_id, document_id=document_id)
 
             total_chunks += len(chunks)
 
             uploaded.append(filename)
 
-        except Exception as e:
+        except Exception:
 
             traceback.print_exc()
+
+            if indexing_attempted:
+                try:
+                    delete_document(document_id, workspace_id)
+                except Exception:
+                    traceback.print_exc()
+
+            _cleanup_new_upload(document_folder, workspace_folder, workspace_folder_created)
 
             return jsonify({
 
                 "error": (
-                    f"Failed to process '{filename}': {str(e)}"
+                    f"Failed to process '{filename}'. Please try again."
                 )
 
             }), 500
@@ -391,7 +487,6 @@ def reset():
 
         workspace_folder = os.path.join(app.config["UPLOAD_FOLDER"], workspace_id)
         if os.path.isdir(workspace_folder):
-            import shutil
             shutil.rmtree(workspace_folder)
 
         if "workspace_id" in session:

@@ -89,16 +89,7 @@ def generate_document_id(chunks):
             "Cannot generate ID for empty document chunks."
         )
 
-    source = chunks[0].metadata.get(
-        "source",
-        "unknown"
-    )
-
-    filename = os.path.basename(source).lower()
-
-    return hashlib.sha256(
-        filename.encode("utf-8")
-    ).hexdigest()
+    return str(uuid.uuid4())
 
 
 # ==========================================
@@ -164,17 +155,17 @@ def get_document_summary(workspace_id):
         metadata = metadata or {}
 
         source = metadata.get("source", "Unknown")
+        document_id = metadata.get("document_id") or os.path.basename(source)
+        filename = metadata.get("filename") or os.path.basename(source)
 
-        filename = os.path.basename(source)
-
-        if filename not in documents:
-
-            documents[filename] = {
+        if document_id not in documents:
+            documents[document_id] = {
+                "document_id": document_id,
                 "filename": filename,
                 "chunks": 0
             }
 
-        documents[filename]["chunks"] += 1
+        documents[document_id]["chunks"] += 1
 
     return {
         "total_documents": len(documents),
@@ -391,7 +382,7 @@ def get_hybrid_retriever(workspace_id, source_filename=None):
 
 
 # ==========================================
-# ADD OR REPLACE DOCUMENTS
+# ADD DOCUMENTS
 # ==========================================
 
 
@@ -408,55 +399,16 @@ def add_documents(chunks, workspace_id, document_id=None):
     if document_id is None:
         document_id = uuid.uuid4().hex
 
-    # Identify the uploaded filename.
-    source = chunks[0].metadata.get("source", "")
-    filename = os.path.basename(source).lower()
-
-    # Find ALL existing records for this filename.
-    # This also catches older records without document_id.
-    stored_data = collection.get(
-        where={"workspace_id": workspace_id},
-        include=["metadatas"]
-    )
-
-    existing_ids = stored_data.get("ids", [])
-    existing_metadatas = stored_data.get("metadatas") or []
-
-    ids_to_delete = []
-
-    for stored_id, metadata in zip(
-        existing_ids,
-        existing_metadatas
-    ):
-
-        metadata = metadata or {}
-
-        stored_source = metadata.get("source", "")
-        stored_filename = os.path.basename(
-            stored_source
-        ).lower()
-
-        if stored_filename == filename and metadata.get("workspace_id") == workspace_id:
-            ids_to_delete.append(stored_id)
-
-    # Remove old and legacy chunks.
-    if ids_to_delete:
-
-        collection.delete(
-            ids=ids_to_delete
-        )
-
-        print(
-            f"Removed {len(ids_to_delete)} existing chunks "
-            f"for {filename}"
-        )
-
-    # Add document identifiers to new chunks.
+    # Document identity is independent of its display filename.
     for index, chunk in enumerate(chunks):
 
         chunk.metadata["document_id"] = document_id
         chunk.metadata["workspace_id"] = workspace_id
         chunk.metadata["chunk_id"] = index
+        chunk.metadata.setdefault(
+            "filename",
+            os.path.basename(chunk.metadata.get("source", "document"))
+        )
 
     # Insert fresh chunks.
     ids = [hashlib.sha256(f"{workspace_id}:{document_id}:{i}".encode()).hexdigest() for i in range(len(chunks))]
@@ -466,8 +418,7 @@ def add_documents(chunks, workspace_id, document_id=None):
     refresh_hybrid_retriever(workspace_id)
 
     print(
-        f"Added {len(chunks)} fresh chunks "
-        f"for {filename}"
+        f"Added {len(chunks)} chunks for document {document_id}"
     )
 
     return vectorstore

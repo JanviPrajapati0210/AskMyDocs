@@ -21,14 +21,23 @@ class FakeCollection:
 
     def get(self, include=None, where=None):
         indices = list(range(len(self.documents)))
-        if where and "workspace_id" in where:
-            indices = [i for i in indices if (self.metadatas[i] or {}).get("workspace_id") == where["workspace_id"]]
+        if where:
+            def matches(metadata, condition):
+                if "$and" in condition:
+                    return all(matches(metadata, item) for item in condition["$and"])
+                return metadata.get(next(iter(condition))) == next(iter(condition.values()))
+            indices = [i for i in indices if matches(self.metadatas[i] or {}, where)]
 
         return {
             "ids": [str(index) for index in indices],
             "documents": [self.documents[i] for i in indices],
             "metadatas": [self.metadatas[i] for i in indices]
         }
+
+    def delete(self, ids):
+        indices = {int(item) for item in ids}
+        self.documents = [doc for i, doc in enumerate(self.documents) if i not in indices]
+        self.metadatas = [meta for i, meta in enumerate(self.metadatas) if i not in indices]
 
 
 # ==========================================
@@ -222,6 +231,26 @@ def test_newly_added_chunks_are_workspace_tagged_and_searchable(monkeypatch):
     assert docs[0].metadata["workspace_id"] == workspace
     assert docs[0].metadata["document_id"]
     assert len(store.added) == 1
+
+
+def test_deleting_one_same_named_document_keeps_the_other(monkeypatch):
+    workspace = "a" * 40
+    store = FakeVectorStore(FakeCollection(
+        documents=["first copy", "second copy"],
+        metadatas=[
+            {"workspace_id": workspace, "document_id": "doc-1", "filename": "same.txt", "source": "/one/same.txt"},
+            {"workspace_id": workspace, "document_id": "doc-2", "filename": "same.txt", "source": "/two/same.txt"},
+        ],
+    ))
+    monkeypatch.setattr(embedder, "get_vectorstore", lambda: store)
+    monkeypatch.setattr(embedder, "refresh_hybrid_retriever", lambda workspace_id: None)
+
+    assert embedder.delete_document("doc-1", workspace) == 1
+
+    remaining = store._collection.get(
+        where={"$and": [{"workspace_id": workspace}, {"document_id": "doc-2"}]}
+    )
+    assert remaining["documents"] == ["second copy"]
 
 
 # ==========================================
