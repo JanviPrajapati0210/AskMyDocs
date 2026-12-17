@@ -90,7 +90,7 @@ def test_upload_processes_supported_file(
 
         "add_documents",
 
-        lambda chunks: added.extend(chunks)
+        lambda chunks, **kwargs: added.extend(chunks)
 
     )
 

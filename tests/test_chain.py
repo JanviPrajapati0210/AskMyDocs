@@ -15,6 +15,9 @@ class FakeCollection:
 
         return self._count
 
+    def get(self, where=None, include=None):
+        return {"ids": ["x"] * self._count}
+
 
 class FakeVectorStore:
 
@@ -61,7 +64,8 @@ def test_ask_refuses_when_vector_store_is_empty(
 
         chain.ask(
             "question",
-            memory=object()
+            memory=object(),
+            workspace_id="a" * 40
         )
 
 
@@ -141,13 +145,14 @@ def test_ask_returns_answer_and_deduplicated_citations(
 
         "build_chain",
 
-        lambda memory: runnable
+        lambda memory, workspace_id: runnable
 
     )
 
     result = chain.ask(
         "How much leave?",
-        memory="memory"
+        memory="memory",
+        workspace_id="a" * 40
     )
 
     assert runnable.received == {

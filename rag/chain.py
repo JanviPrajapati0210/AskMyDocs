@@ -1,40 +1,68 @@
+
 import os
+import re
 
 from dotenv import load_dotenv
 
 from langchain_groq import ChatGroq
-
-from langchain.chains import (
-    ConversationalRetrievalChain
-)
-
-from langchain.memory import (
-    ConversationBufferMemory
-)
-
+from langchain.chains import ConversationalRetrievalChain
+from langchain.memory import ConversationBufferMemory
 from langchain.prompts import PromptTemplate
 
-from rag.embedder import get_vectorstore
+from langchain.retrievers import ContextualCompressionRetriever
+
+from langchain.retrievers.document_compressors import (
+    CrossEncoderReranker
+)
+
+from langchain_community.cross_encoders import (
+    HuggingFaceCrossEncoder
+)
+
+from rag.embedder import (
+    get_vectorstore,
+    get_hybrid_retriever,
+    find_source_in_question,
+    TOP_K
+)
 
 
 load_dotenv()
 
 
-# Custom RAG prompt
+RERANKER_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+
+_reranker_instance = None
+
+
+# ==========================================
+# PROMPT
+# ==========================================
+
 QA_PROMPT = PromptTemplate.from_template(
     """
-You are a helpful assistant.
+You are a precise document question-answering assistant.
 
-Answer the question using ONLY the context below.
+Answer using ONLY the information in the provided context.
+
+IMPORTANT RULES:
+
+1. Do not use outside knowledge.
+2. Do not invent facts or missing policy details.
+3. If the question explicitly identifies a document,
+   answer only from that document's retrieved context.
+4. If the context contains conflicting policies,
+   do not combine them into one answer.
+5. If multiple policies are present and no specific
+   document is requested, identify which document
+   supports each relevant figure.
+6. Answer the exact question being asked.
+7. Keep the answer concise and clear.
 
 If the answer is not available in the context,
-say:
+respond exactly:
 
 "I don't have enough information to answer that."
-
-Do NOT make up information.
-
-Be concise and clear.
 
 Context:
 {context}
@@ -47,105 +75,151 @@ Answer:
 )
 
 
-def create_memory():
-    """
-    Creates a new conversation memory object.
+# ==========================================
+# MEMORY
+# ==========================================
 
-    The memory stores previous user questions
-    and assistant answers.
-    """
+def create_memory():
 
     return ConversationBufferMemory(
         memory_key="chat_history",
-
         return_messages=True,
-
         output_key="answer"
     )
 
 
-def build_chain(memory):
-    """
-    Builds the ConversationalRetrievalChain.
+# ==========================================
+# RERANKER
+# ==========================================
 
-    Current retrieval method:
-        Vector similarity search.
+def get_reranker():
 
-    Hybrid retrieval integration is planned
-    for Phase 2.
-    """
+    global _reranker_instance
+
+    if _reranker_instance is None:
+
+        cross_encoder = HuggingFaceCrossEncoder(
+            model_name=RERANKER_MODEL,
+            model_kwargs={
+                "device": "cpu"
+            }
+        )
+
+        _reranker_instance = CrossEncoderReranker(
+            model=cross_encoder,
+            top_n=TOP_K
+        )
+
+    return _reranker_instance
+
+
+# ==========================================
+# BUILD RAG CHAIN
+# ==========================================
+
+def build_chain(memory, workspace_id, source_filename=None):
 
     llm = ChatGroq(
         model="openai/gpt-oss-20b",
-
         temperature=0,
-
         api_key=os.getenv("GROQ_API_KEY")
     )
 
-    vectorstore = get_vectorstore()
+    # Step 1: Select the appropriate retriever.
+    if source_filename is None:
 
-    retriever = vectorstore.as_retriever(
-        search_kwargs={
-            "k": 4
-        }
+        hybrid_retriever = get_hybrid_retriever(workspace_id)
+
+    else:
+
+        hybrid_retriever = get_hybrid_retriever(
+            workspace_id,
+            source_filename=source_filename
+        )
+
+    if hybrid_retriever is None:
+
+        raise ValueError(
+            "No documents available for retrieval."
+        )
+
+    # Step 2: Rerank retrieved candidates.
+    compression_retriever = ContextualCompressionRetriever(
+        base_compressor=get_reranker(),
+        base_retriever=hybrid_retriever
     )
 
+    # Step 3: Build conversational RAG chain.
     chain = ConversationalRetrievalChain.from_llm(
         llm=llm,
-
-        retriever=retriever,
-
+        retriever=compression_retriever,
         memory=memory,
-
         combine_docs_chain_kwargs={
             "prompt": QA_PROMPT
         },
-
         return_source_documents=True,
-
         output_key="answer",
-
         verbose=False
     )
 
     return chain
 
 
-def ask(question: str, memory) -> dict:
-    """
-    Executes a conversational RAG query.
+# ==========================================
+# CHECK EXPLICIT FILENAME
+# ==========================================
 
+def get_requested_source(question, workspace_id):
+
+    """
     Returns:
-        {
-            "answer": "...",
-            "sources": [...]
-        }
+        (filename, error)
+
+    If no filename is mentioned:
+        (None, None)
+
+    If a filename exists:
+        (filename, None)
+
+    If a filename is mentioned but unavailable:
+        (None, error)
     """
 
-    vectorstore = get_vectorstore()
+    filename_pattern = (
+        r"\b[\w.-]+\.(?:pdf|docx|txt)\b"
+    )
 
-    if vectorstore._collection.count() == 0:
+    mentioned = re.search(
+        filename_pattern,
+        question,
+        flags=re.IGNORECASE
+    )
 
-        raise ValueError(
-            "No documents uploaded yet. "
-            "Please upload a PDF, DOCX, or TXT file first."
+    if not mentioned:
+        return None, None
+
+    filename = find_source_in_question(question, workspace_id)
+
+    if filename is None:
+
+        return None, (
+            "The requested document was not found "
+            "in the uploaded documents."
         )
 
-    chain = build_chain(memory)
+    return filename, None
 
-    result = chain.invoke({
-        "question": question
-    })
+
+# ==========================================
+# FORMAT CITATIONS
+# ==========================================
+
+def format_sources(source_documents):
 
     seen = set()
-
     sources = []
 
-    for doc in result.get(
-        "source_documents",
-        []
-    ):
+    for doc in source_documents:
 
         raw_source = doc.metadata.get(
             "source",
@@ -154,66 +228,152 @@ def ask(question: str, memory) -> dict:
 
         filename = os.path.basename(raw_source)
 
-        page = doc.metadata.get(
-            "page",
-            None
-        )
-
-        content = doc.page_content.strip()
+        page = doc.metadata.get("page")
 
         clean_content = " ".join(
-            content.split()
+            doc.page_content.split()
         )
 
-        excerpt = clean_content[:120]
+        if not clean_content:
+            continue
 
-        if len(clean_content) > 120:
+        normalized_content = clean_content.lower()
 
-            excerpt += "..."
+        if page is not None:
 
-        key = f"{filename}_{page}"
+            key = (
+                filename,
+                page
+            )
+
+        else:
+
+            key = (
+                filename,
+                None,
+                normalized_content
+            )
 
         if key in seen:
-
             continue
 
         seen.add(key)
 
+        excerpt = clean_content[:200]
+
+        if len(clean_content) > 200:
+            excerpt += "..."
+
         sources.append({
-
             "filename": filename,
-
             "page": (
                 page + 1
                 if page is not None
                 else None
             ),
-
             "excerpt": excerpt
         })
 
-    return {
-
-        "answer": result["answer"],
-
-        "sources": sources
-
-    }
+    return sources
 
 
-def ask_stream(question: str, memory):
-    """
-    Generator version of ask().
+# ==========================================
+# DEBUG RETRIEVED CHUNKS
+# ==========================================
 
-    Yields:
-        {"token": "..."}
-        {"done": True, "sources": [...]}
-        {"error": "..."}
-    """
+def print_retrieved_chunks(source_documents):
+
+    print(
+        "\n========== RETRIEVED SOURCE CHUNKS =========="
+    )
+
+    for index, doc in enumerate(source_documents):
+
+        print(f"\nCHUNK {index + 1}")
+
+        print("METADATA:", doc.metadata)
+
+        print(
+            "CONTENT:",
+            doc.page_content[:400]
+        )
+
+    print(
+        "\n=============================================\n"
+    )
+
+
+# ==========================================
+# NORMAL QUESTION ANSWERING
+# ==========================================
+
+def ask(question: str, memory, workspace_id) -> dict:
 
     vectorstore = get_vectorstore()
 
-    if vectorstore._collection.count() == 0:
+    from rag.embedder import _require_workspace
+    _require_workspace(workspace_id)
+    if not vectorstore._collection.get(where={"workspace_id": workspace_id}, include=["metadatas"]).get("ids"):
+
+        raise ValueError(
+            "No documents uploaded yet. "
+            "Please upload a PDF, DOCX, or TXT file first."
+        )
+
+    # Step 1: Identify explicitly requested source.
+    source_filename, source_error = get_requested_source(
+        question, workspace_id
+    )
+
+    if source_error:
+
+        return {
+            "answer": source_error,
+            "sources": []
+        }
+
+    # Step 2: Build the chain using the selected source.
+    if source_filename is None:
+
+        chain = build_chain(memory, workspace_id)
+
+    else:
+
+        chain = build_chain(
+            memory,
+            workspace_id,
+            source_filename=source_filename
+        )
+
+    # Step 3: Execute retrieval and generation.
+    result = chain.invoke({
+        "question": question
+    })
+
+    source_documents = result.get(
+        "source_documents",
+        []
+    )
+
+    print_retrieved_chunks(source_documents)
+
+    return {
+        "answer": result["answer"],
+        "sources": format_sources(source_documents)
+    }
+
+
+# ==========================================
+# STREAMING QUESTION ANSWERING
+# ==========================================
+
+def ask_stream(question: str, memory, workspace_id):
+
+    vectorstore = get_vectorstore()
+
+    from rag.embedder import _require_workspace
+    _require_workspace(workspace_id)
+    if not vectorstore._collection.get(where={"workspace_id": workspace_id}, include=["metadatas"]).get("ids"):
 
         yield {
             "error": (
@@ -226,98 +386,65 @@ def ask_stream(question: str, memory):
 
     try:
 
-        chain = build_chain(memory)
+        source_filename, source_error = get_requested_source(
+            question, workspace_id
+        )
 
-        full_answer = ""
+        if source_error:
+
+            yield {
+                "error": source_error
+            }
+
+            return
+
+        if source_filename is None:
+
+                chain = build_chain(memory, workspace_id)
+
+        else:
+
+                chain = build_chain(
+                    memory,
+                    workspace_id,
+                    source_filename=source_filename
+                )
+
+        source_documents = []
 
         for chunk in chain.stream({
-
             "question": question
-
         }):
 
-            token = chunk.get(
-                "answer",
-                ""
-            )
+            if "source_documents" in chunk:
+
+                source_documents = chunk[
+                    "source_documents"
+                ]
+
+            token = chunk.get("answer", "")
 
             if token:
-
-                full_answer += token
 
                 yield {
                     "token": token
                 }
 
-        # Current implementation retrieves citations
-        # separately from the original question.
-        # Citation consistency is a Phase 2/3 improvement.
-
-        source_docs = vectorstore.similarity_search(
-            question,
-            k=4
-        )
-
-        seen = set()
-
-        sources = []
-
-        for doc in source_docs:
-
-            filename = os.path.basename(
-                doc.metadata.get(
-                    "source",
-                    "unknown"
-                )
-            )
-
-            page = doc.metadata.get(
-                "page",
-                None
-            )
-
-            clean_content = " ".join(
-                doc.page_content.split()
-            )
-
-            excerpt = clean_content[:120]
-
-            if len(clean_content) > 120:
-
-                excerpt += "..."
-
-            key = f"{filename}_{page}"
-
-            if key in seen:
-
-                continue
-
-            seen.add(key)
-
-            sources.append({
-
-                "filename": filename,
-
-                "page": (
-                    page + 1
-                    if page is not None
-                    else None
-                ),
-
-                "excerpt": excerpt
-
-            })
-
         yield {
-
             "done": True,
-
-            "sources": sources
-
+            "sources": format_sources(
+                source_documents
+            )
         }
 
     except Exception as e:
 
+        print(
+            f"Streaming error: {e}"
+        )
+
         yield {
-            "error": str(e)
+            "error": (
+                "Unable to process your question."
+            )
         }

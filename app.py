@@ -1,7 +1,9 @@
+
 import os
 import traceback
 import uuid
 import json
+import secrets
 
 from flask import (
     Flask,
@@ -20,7 +22,9 @@ from rag.loader import load_and_chunk
 
 from rag.embedder import (
     add_documents,
-    reset_vectorstore
+    reset_workspace,
+    get_document_summary,
+    WorkspaceRequiredError
 )
 
 from rag.chain import (
@@ -32,15 +36,24 @@ from rag.chain import (
 load_dotenv()
 
 
+# ==========================================
+# FLASK CONFIGURATION
+# ==========================================
+
 app = Flask(__name__)
 
-app.secret_key = os.getenv(
-    "SECRET_KEY",
-    "dev-secret-change-in-production"
-)
+app.secret_key = os.getenv("SECRET_KEY")
+if not app.secret_key:
+    if os.getenv("FLASK_ENV") == "development" or os.getenv("PYTEST_CURRENT_TEST"):
+        app.secret_key = secrets.token_hex(32)
+    else:
+        raise RuntimeError("SECRET_KEY must be configured before starting AskMyDocs.")
 
 
-# Configuration
+# ==========================================
+# APPLICATION CONFIGURATION
+# ==========================================
+
 UPLOAD_FOLDER = "uploads"
 
 ALLOWED_EXTENSIONS = {
@@ -57,7 +70,20 @@ os.makedirs(
 )
 
 
+# ==========================================
+# CONVERSATION MEMORY
+# ==========================================
+
 conversation_memories = {}
+
+
+def get_workspace_id():
+    """Return the random workspace credential held in Flask's signed session."""
+    workspace_id = session.get("workspace_id")
+    if not isinstance(workspace_id, str) or len(workspace_id) < 32:
+        workspace_id = secrets.token_urlsafe(32)
+        session["workspace_id"] = workspace_id
+    return workspace_id
 
 
 def allowed_file(filename):
@@ -74,13 +100,7 @@ def get_memory():
     Gets or creates memory for the current session.
     """
 
-    if "session_id" not in session:
-
-        session["session_id"] = str(
-            uuid.uuid4()
-        )
-
-    sid = session["session_id"]
+    sid = get_workspace_id()
 
     if sid not in conversation_memories:
 
@@ -89,11 +109,59 @@ def get_memory():
     return conversation_memories[sid]
 
 
+# ==========================================
+# HOME PAGE
+# ==========================================
+
 @app.route("/")
 def home():
 
     return render_template("index.html")
 
+
+# ==========================================
+# GET EXISTING DOCUMENTS
+# ==========================================
+
+@app.route("/documents", methods=["GET"])
+def documents():
+
+    """
+    Returns previously uploaded documents
+    stored in ChromaDB.
+
+    This allows the frontend to display
+    existing documents after Flask restarts.
+    """
+
+    try:
+
+        summary = get_document_summary(get_workspace_id())
+
+        return jsonify({
+
+            "status": "success",
+
+            **summary
+
+        })
+
+    except Exception:
+
+        traceback.print_exc()
+
+        return jsonify({
+
+            "error": (
+                "Unable to retrieve uploaded documents."
+            )
+
+        }), 500
+
+
+# ==========================================
+# UPLOAD DOCUMENTS
+# ==========================================
 
 @app.route("/upload", methods=["POST"])
 def upload():
@@ -143,8 +211,13 @@ def upload():
             file.filename
         )
 
+        workspace_id = get_workspace_id()
+        workspace_folder = os.path.join(
+            app.config["UPLOAD_FOLDER"], workspace_id
+        )
+        os.makedirs(workspace_folder, exist_ok=True)
         filepath = os.path.join(
-            app.config["UPLOAD_FOLDER"],
+            workspace_folder,
             filename
         )
 
@@ -165,13 +238,15 @@ def upload():
 
                 }), 400
 
-            add_documents(chunks)
+            add_documents(chunks, workspace_id=workspace_id, document_id=uuid.uuid4().hex)
 
             total_chunks += len(chunks)
 
             uploaded.append(filename)
 
         except Exception as e:
+
+            traceback.print_exc()
 
             return jsonify({
 
@@ -196,6 +271,10 @@ def upload():
 
     })
 
+
+# ==========================================
+# CHAT
+# ==========================================
 
 @app.route("/chat", methods=["POST"])
 def chat():
@@ -237,7 +316,8 @@ def chat():
 
         result = ask(
             question,
-            memory
+            memory,
+            get_workspace_id()
         )
 
         return jsonify({
@@ -270,6 +350,10 @@ def chat():
         }), 500
 
 
+# ==========================================
+# NEW CHAT
+# ==========================================
+
 @app.route("/new-chat", methods=["POST"])
 def new_chat():
 
@@ -278,9 +362,9 @@ def new_chat():
     Keeps uploaded documents.
     """
 
-    if "session_id" in session:
+    if "workspace_id" in session:
 
-        sid = session["session_id"]
+        sid = session["workspace_id"]
 
         conversation_memories[sid] = create_memory()
 
@@ -293,27 +377,26 @@ def new_chat():
     })
 
 
+# ==========================================
+# RESET ALL DOCUMENTS
+# ==========================================
+
 @app.route("/reset", methods=["POST"])
 def reset():
 
     try:
 
-        reset_vectorstore()
+        workspace_id = get_workspace_id()
+        reset_workspace(workspace_id)
 
-        for f in os.listdir(UPLOAD_FOLDER):
+        workspace_folder = os.path.join(app.config["UPLOAD_FOLDER"], workspace_id)
+        if os.path.isdir(workspace_folder):
+            import shutil
+            shutil.rmtree(workspace_folder)
 
-            file_path = os.path.join(
-                UPLOAD_FOLDER,
-                f
-            )
+        if "workspace_id" in session:
 
-            if os.path.isfile(file_path):
-
-                os.remove(file_path)
-
-        if "session_id" in session:
-
-            sid = session["session_id"]
+            sid = session["workspace_id"]
 
             conversation_memories[sid] = create_memory()
 
@@ -327,12 +410,18 @@ def reset():
 
     except Exception as e:
 
+        traceback.print_exc()
+
         return jsonify({
 
             "error": str(e)
 
         }), 500
 
+
+# ==========================================
+# STREAMING RESPONSE
+# ==========================================
 
 @app.route("/stream", methods=["GET"])
 def stream():
@@ -382,7 +471,8 @@ def stream():
 
             for chunk in ask_stream(
                 question,
-                memory
+                memory,
+                get_workspace_id()
             ):
 
                 yield (
@@ -391,8 +481,10 @@ def stream():
 
         except Exception as e:
 
+            traceback.print_exc()
+
             yield (
-                f'data: {json.dumps({"error": str(e)})}\n\n'
+                f'data: {json.dumps({"error": "Streaming failed."})}\n\n'
             )
 
     return Response(
@@ -413,6 +505,10 @@ def stream():
 
     )
 
+
+# ==========================================
+# APPLICATION ENTRY POINT
+# ==========================================
 
 if __name__ == "__main__":
 
